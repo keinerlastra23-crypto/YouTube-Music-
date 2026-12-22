@@ -1,241 +1,197 @@
 
 // ==UserScript==
-// @name         YouTube Music Background Helper iOS
-// @namespace    https://github.com/keinerlastra23-crypto
-// @version      2.0.0
-// @description  Reduce background playback interruptions on iOS Orion
-// @author       Keiner Daniel
+// @name         YTM iOS · audio en segundo plano
+// @namespace    venice.ai/ytm-ios-bg
+// @version      1.0.0
+// @description  Evita que YouTube Music (vista móvil) pause la reproducción al salir de la app, bloquear el iPhone, cambiar de pestaña o minimizar.
+// @author       Venice
 // @match        https://music.youtube.com/*
+// @match        https://www.youtube.com/*
 // @run-at       document-start
-// @sandbox      raw
+// @inject-into  page
 // @grant        none
+// @noframes
 // ==/UserScript==
 
 (() => {
-    'use strict';
+  'use strict';
 
-    const TAG = '[YTM Background 2.0]';
-    const log = (...args) => console.info(TAG, ...args);
+  /* ================= estado ================= */
+  let enabled   = true;   // interruptor maestro
+  let userPaused = false; // pausa hecha por ti -> se respeta
+  let hasPlayed = false;  // no intentar autoplay antes de tiempo
+  let bound     = null;   // <video> actual
+  let audioCtx  = null;
+  let keepAlive = null;
 
-    // Recover native visibility getters before overriding them.
-    const hiddenDescriptor =
-        Object.getOwnPropertyDescriptor(
-            Document.prototype, 'hidden'
-        );
+  const W = window;
 
-    const visibilityDescriptor =
-        Object.getOwnPropertyDescriptor(
-            Document.prototype, 'visibilityState'
-        );
+  /* ================= 1. visibilidad falsa ================= */
+  const realHidden   = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+  const realVis      = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+  const realHasFocus = Document.prototype.hasFocus;
 
-    const getNativeHidden = () => {
-        try {
-            return hiddenDescriptor?.get
-                ? hiddenDescriptor.get.call(document)
-                : false;
-        } catch {
-            return false;
-        }
-    };
+  const def = (obj, prop, getter) => {
+    try { Object.defineProperty(obj, prop, { configurable: true, get: getter }); } catch (_) {}
+  };
 
-    // Prevent YouTube from detecting background visibility.
-    function override(object, property, getter) {
-        try {
-            Object.defineProperty(object, property, {
-                configurable: true,
-                get: getter
-            });
-            return true;
-        } catch (error) {
-            log('Override failed:', property, error);
-            return false;
-        }
-    }
-
-    override(document, 'hidden', () => false);
-    override(document, 'webkitHidden', () => false);
-    override(document, 'visibilityState', () => 'visible');
-    override(document, 'webkitVisibilityState', () => 'visible');
-
+  const installVisibility = () => {
+    def(Document.prototype, 'hidden', function () {
+      return enabled ? false : realHidden.get.call(this);
+    });
+    def(Document.prototype, 'visibilityState', function () {
+      return enabled ? 'visible' : realVis.get.call(this);
+    });
+    def(Document.prototype, 'webkitHidden', function () {
+      return enabled ? false : realHidden.get.call(this);
+    });
+    def(Document.prototype, 'webkitVisibilityState', function () {
+      return enabled ? 'visible' : realVis.get.call(this);
+    });
     try {
-        document.hasFocus = () => true;
-    } catch (error) {
-        log('Focus override unavailable', error);
+      Document.prototype.hasFocus = function () {
+        return enabled ? true : realHasFocus.call(this);
+      };
+    } catch (_) {}
+  };
+
+  /* ================= 2. sesión de audio iOS ================= */
+  const setAudioSession = () => {
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (_) {}
+  };
+
+  /* ================= 3. mantener el audio despierto ================= */
+  const wake = () => {
+    try {
+      if (!audioCtx) audioCtx = new (W.AudioContext || W.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (!keepAlive) {
+        const osc  = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        gain.gain.value = 0.0001;  // inaudible pero mantiene la sesión activa
+        osc.frequency.value = 60;
+        osc.connect(gain).connect(audioCtx.destination);
+        osc.start();
+        keepAlive = osc;
+      }
+    } catch (_) {}
+  };
+
+  /* ================= 4. elemento de vídeo ================= */
+  const video = () =>
+    document.querySelector('video.html5-main-video') || document.querySelector('video');
+
+  const click = (sel) => { const b = document.querySelector(sel); if (b) b.click(); };
+
+  const tryPlay = (v) => {
+    if (!v || !v.paused) return;
+    wake();
+    setAudioSession();
+    const p = v.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  };
+
+  const onPause = () => {
+    if (!enabled || !hasPlayed || userPaused) return;
+    // si hay gesto reciente del usuario, es una pausa voluntaria
+    if (navigator.userActivation && navigator.userActivation.isActive) {
+      userPaused = true;
+      return;
     }
+    const v = bound;
+    const retry = (ms) => setTimeout(() => {
+      if (enabled && !userPaused && v && v.paused) tryPlay(v);
+    }, ms);
+    retry(150);
+    retry(900);
+    retry(2000);
+  };
 
-    // Block background visibility notifications before
-    // YouTube's own listeners receive them.
-    const originalAdd = EventTarget.prototype.addEventListener;
-    const originalRemove = EventTarget.prototype.removeEventListener;
+  const bindVideo = (v) => {
+    if (!v || v === bound) return;
+    bound = v;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.addEventListener('play',    () => { hasPlayed = true; userPaused = false; setAudioSession(); wake(); });
+    v.addEventListener('playing', () => { hasPlayed = true; setAudioSession(); wake(); });
+    v.addEventListener('pause',   onPause);
+  };
 
-    const blockedEvents = new Set([
-        'visibilitychange',
-        'webkitvisibilitychange'
-    ]);
+  /* ================= 5. controles de pantalla de bloqueo ================= */
+  const bindMediaSession = () => {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
+    const set = (a, f) => { try { ms.setActionHandler(a, f); } catch (_) {} };
 
-    const listenerMap = new WeakMap();
+    set('play',  () => { userPaused = false; tryPlay(video()); });
+    set('pause', () => { userPaused = true; const v = video(); if (v) v.pause(); });
+    set('stop',  () => { userPaused = true; const v = video(); if (v) v.pause(); });
+    set('previoustrack', () => click('.previous-button'));
+    set('nexttrack',     () => click('.next-button'));
+    set('seekbackward', (d) => { const v = video(); if (v) v.currentTime = Math.max(0, v.currentTime - (d.seekOffset || 10)); });
+    set('seekforward',  (d) => { const v = video(); if (v) v.currentTime += (d.seekOffset || 10); });
+    set('seekto',       (d) => { const v = video(); if (v && typeof d.seekTime === 'number') v.currentTime = d.seekTime; });
+  };
 
-    function isProtectedTarget(target, type) {
-        if (target !== window && target !== document) {
-            return false;
-        }
-
-        return blockedEvents.has(type) ||
-            (target === window && type === 'blur');
+  /* ================= 6. bucle de vigilancia ================= */
+  setInterval(() => {
+    if (!enabled) return;
+    const v = video();
+    if (v) bindVideo(v);
+    if (v && !v.paused) {
+      try { if (navigator.mediaSession) navigator.mediaSession.playbackState = 'playing'; } catch (_) {}
     }
+  }, 500);
 
-    EventTarget.prototype.addEventListener = function (
-        type, listener, options
-    ) {
-        if (!listener || !isProtectedTarget(this, type)) {
-            return originalAdd.call(this, type, listener, options);
-        }
+  /* ================= 7. eventos propios ================= */
+  document.addEventListener('visibilitychange', () => {
+    if (!enabled || !hasPlayed || userPaused) return;
+    const v = video();
+    if (v) setTimeout(() => tryPlay(v), 60);
+    wake();
+  }, true);
 
-        let targetMap = listenerMap.get(this);
+  W.addEventListener('focus',   () => { if (enabled && hasPlayed && !userPaused) tryPlay(video()); });
+  W.addEventListener('pageshow', () => { if (enabled) { wake(); bindMediaSession(); } });
+  document.addEventListener('touchend', wake, { passive: true, once: true });
+  document.addEventListener('click',    wake, { passive: true, once: true });
 
-        if (!targetMap) {
-            targetMap = new Map();
-            listenerMap.set(this, targetMap);
-        }
-
-        const capture = typeof options === 'boolean'
-            ? options
-            : !!options?.capture;
-
-        const key = `${type}:${capture}`;
-
-        let eventMap = targetMap.get(key);
-
-        if (!eventMap) {
-            eventMap = new Map();
-            targetMap.set(key, eventMap);
-        }
-
-        let wrapped = eventMap.get(listener);
-
-        if (!wrapped) {
-            wrapped = function (event) {
-                // Only suppress background-related notifications.
-                if (getNativeHidden()) {
-                    return;
-                }
-
-                if (typeof listener === 'function') {
-                    return listener.call(this, event);
-                }
-
-                return listener.handleEvent.call(listener, event);
-            };
-
-            eventMap.set(listener, wrapped);
-        }
-
-        return originalAdd.call(this, type, wrapped, options);
+  /* ================= 8. botón de control ================= */
+  const addBadge = () => {
+    if (document.getElementById('ytm-bg-badge') || !document.body) return;
+    const b = document.createElement('button');
+    b.id = 'ytm-bg-badge';
+    Object.assign(b.style, {
+      position: 'fixed', left: '8px', bottom: '150px', zIndex: '2147483000',
+      width: '36px', height: '36px', borderRadius: '50%', border: 'none',
+      background: 'rgba(0,0,0,.6)', color: '#7bd88f', fontSize: '11px',
+      fontWeight: '700', fontFamily: 'system-ui,sans-serif', opacity: '.6',
+      cursor: 'pointer'
+    });
+    const paint = () => {
+      b.textContent = enabled ? 'BG' : 'BG';
+      b.style.color = enabled ? '#7bd88f' : '#8a8a8a';
+      b.title = enabled ? 'Segundo plano activo (toca para desactivar)' : 'Segundo plano desactivado (toca para activar)';
     };
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      enabled = !enabled;
+      paint();
+      if (enabled) { const v = video(); if (v && hasPlayed && !userPaused) tryPlay(v); }
+    });
+    paint();
+    document.body.appendChild(b);
+  };
 
-    EventTarget.prototype.removeEventListener = function (
-        type, listener, options
-    ) {
-        if (!listener || !isProtectedTarget(this, type)) {
-            return originalRemove.call(this, type, listener, options);
-        }
+  /* ================= arranque ================= */
+  installVisibility();
+  setAudioSession();
+  bindMediaSession();
 
-        const capture = typeof options === 'boolean'
-            ? options
-            : !!options?.capture;
-
-        const key = `${type}:${capture}`;
-        const wrapped = listenerMap.get(this)?.get(key)?.get(listener);
-
-        return originalRemove.call(
-            this, type, wrapped || listener, options
-        );
-    };
-
-    // Early capture fallback for listeners registered before
-    // the interception layer.
-    const stopBackgroundEvent = event => {
-        if (getNativeHidden()) {
-            event.stopImmediatePropagation();
-        }
-    };
-
-    originalAdd.call(
-        window, 'visibilitychange', stopBackgroundEvent, true
-    );
-
-    originalAdd.call(
-        window, 'webkitvisibilitychange', stopBackgroundEvent, true
-    );
-
-    originalAdd.call(
-        window, 'blur', stopBackgroundEvent, true
-    );
-
-    // Observe the actual media element without modifying
-    // play(), pause(), or user playback controls.
-    const watched = new WeakSet();
-
-    function watchVideo(video) {
-        if (!(video instanceof HTMLVideoElement) ||
-            watched.has(video)) return;
-
-        watched.add(video);
-
-        for (const event of [
-            'play', 'playing', 'pause',
-            'waiting', 'stalled', 'ended', 'error'
-        ]) {
-            video.addEventListener(event, () => {
-                log('Media event:', event, {
-                    paused: video.paused,
-                    readyState: video.readyState,
-                    networkState: video.networkState,
-                    nativeHidden: getNativeHidden()
-                });
-            });
-        }
-
-        log('Media element detected');
-    }
-
-    function scan(root) {
-        if (!root?.querySelectorAll) return;
-
-        if (root instanceof HTMLVideoElement) {
-            watchVideo(root);
-        }
-
-        root.querySelectorAll('video').forEach(watchVideo);
-    }
-
-    function initialize() {
-        if (!document.documentElement) {
-            requestAnimationFrame(initialize);
-            return;
-        }
-
-        scan(document);
-
-        const observer = new MutationObserver(records => {
-            for (const record of records) {
-                for (const node of record.addedNodes) {
-                    if (node.nodeType === Node.ELEMENT_NODE) {
-                        scan(node);
-                    }
-                }
-            }
-        });
-
-        observer.observe(document.documentElement, {
-            childList: true,
-            subtree: true
-        });
-
-        log('Initialized successfully');
-    }
-
-    initialize();
-
-    log('Background protection active');
+  document.addEventListener('DOMContentLoaded', () => {
+    addBadge();
+    bindMediaSession();
+    setAudioSession();
+  }, { once: true });
 })();
